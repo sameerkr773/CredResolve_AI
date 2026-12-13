@@ -1,0 +1,183 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      PRISMDESK_DB_PASSWORD: ${PRISMDESK_DB_PASSWORD:?set PRISMDESK_DB_PASSWORD}
+      FIELDLEDGER_DB_PASSWORD: ${FIELDLEDGER_DB_PASSWORD:?set FIELDLEDGER_DB_PASSWORD}
+      FIELDLEDGER_READONLY_DB_PASSWORD: ${FIELDLEDGER_READONLY_DB_PASSWORD:?set FIELDLEDGER_READONLY_DB_PASSWORD}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./infrastructure/postgres:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      retries: 15
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      retries: 10
+  api:
+    build: ./apps/api
+    networks: [default, runner_internal]
+    volumes:
+      - ./sandbox-app/business-rules:/approved-business-rules:ro
+      - ./sandbox-app/backend/app:/approved-source:ro
+    environment:
+      DEMO_MODE: ${DEMO_MODE:-false}
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL}
+      MIGRATION_DATABASE_URL: ${MIGRATION_DATABASE_URL:-}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      FIELDLEDGER_READONLY_DATABASE_URL: ${FIELDLEDGER_READONLY_DATABASE_URL:?set FIELDLEDGER_READONLY_DATABASE_URL}
+      FIELDLEDGER_API_URL: http://fieldledger-api:8001
+      FIELDLEDGER_INTERNAL_TOKEN: ${FIELDLEDGER_INTERNAL_TOKEN:?set FIELDLEDGER_INTERNAL_TOKEN}
+      GITHUB_REPOSITORY: ${GITHUB_REPOSITORY:-}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      GITHUB_BASE_REF: ${GITHUB_BASE_REF:-main}
+      GITHUB_SOURCE_PREFIX: ${GITHUB_SOURCE_PREFIX:-sandbox-app/backend}
+      SANDBOX_RUNNER_URL: http://sandbox-runner:8080
+      SANDBOX_SERVICE_TOKEN: ${SANDBOX_SERVICE_TOKEN:?set SANDBOX_SERVICE_TOKEN}
+      MODEL_PROVIDER: ${MODEL_PROVIDER:-openai}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_FAST_MODEL: ${OPENAI_FAST_MODEL:-gpt-6-luna}
+      AWS_REGION: ${AWS_REGION:-}
+      BEDROCK_MODEL_ID: ${BEDROCK_MODEL_ID:-}
+      AWS_BEARER_TOKEN_BEDROCK: ${AWS_BEARER_TOKEN_BEDROCK:-}
+      MODEL_INPUT_USD_PER_MILLION: ${MODEL_INPUT_USD_PER_MILLION:-}
+      MODEL_OUTPUT_USD_PER_MILLION: ${MODEL_OUTPUT_USD_PER_MILLION:-}
+      JWKS_URL: ${JWKS_URL:-http://web:3000/api/auth/jwks}
+      JWT_ISSUER: ${JWT_ISSUER:-http://localhost:3000}
+      JWT_AUDIENCE: ${JWT_AUDIENCE:-prismdesk-api}
+    depends_on:
+      postgres: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/ready', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      start_period: 30s
+      retries: 6
+    ports: ["127.0.0.1:8000:8000"]
+  worker:
+    build: ./apps/api
+    networks: [default, runner_internal]
+    volumes:
+      - ./sandbox-app/business-rules:/approved-business-rules:ro
+      - ./sandbox-app/backend/app:/approved-source:ro
+    command: ["celery", "-A", "app.worker.celery_app", "worker", "--loglevel=info"]
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL}
+      MIGRATION_DATABASE_URL: ${MIGRATION_DATABASE_URL:-}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      FIELDLEDGER_READONLY_DATABASE_URL: ${FIELDLEDGER_READONLY_DATABASE_URL:?set FIELDLEDGER_READONLY_DATABASE_URL}
+      FIELDLEDGER_API_URL: http://fieldledger-api:8001
+      FIELDLEDGER_INTERNAL_TOKEN: ${FIELDLEDGER_INTERNAL_TOKEN:?set FIELDLEDGER_INTERNAL_TOKEN}
+      GITHUB_REPOSITORY: ${GITHUB_REPOSITORY:-}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      GITHUB_BASE_REF: ${GITHUB_BASE_REF:-main}
+      GITHUB_SOURCE_PREFIX: ${GITHUB_SOURCE_PREFIX:-sandbox-app/backend}
+      SANDBOX_RUNNER_URL: http://sandbox-runner:8080
+      SANDBOX_SERVICE_TOKEN: ${SANDBOX_SERVICE_TOKEN:?set SANDBOX_SERVICE_TOKEN}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_FAST_MODEL: ${OPENAI_FAST_MODEL:-gpt-6-luna}
+      MODEL_PROVIDER: ${MODEL_PROVIDER:-openai}
+      ENABLE_INVESTIGATION: ${ENABLE_INVESTIGATION:-true}
+      ENABLE_PRODUCT: ${ENABLE_PRODUCT:-true}
+      AWS_REGION: ${AWS_REGION:-}
+      BEDROCK_MODEL_ID: ${BEDROCK_MODEL_ID:-}
+      AWS_BEARER_TOKEN_BEDROCK: ${AWS_BEARER_TOKEN_BEDROCK:-}
+      MODEL_INPUT_USD_PER_MILLION: ${MODEL_INPUT_USD_PER_MILLION:-}
+      MODEL_OUTPUT_USD_PER_MILLION: ${MODEL_OUTPUT_USD_PER_MILLION:-}
+    depends_on:
+      redis: {condition: service_healthy}
+      postgres: {condition: service_healthy}
+      api: {condition: service_healthy}
+      sandbox-runner: {condition: service_healthy}
+  celery-beat:
+    build: ./apps/api
+    command: ["celery", "-A", "app.worker.celery_app", "beat", "--loglevel=info", "--schedule=/tmp/celerybeat-schedule"]
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      GITHUB_REPOSITORY: ${GITHUB_REPOSITORY:-}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+    depends_on:
+      redis: {condition: service_healthy}
+      postgres: {condition: service_healthy}
+      api: {condition: service_healthy}
+  web:
+    build: ./apps/web
+    environment:
+      DEMO_MODE: ${DEMO_MODE:-false}
+      FIELDLEDGER_PUBLIC_URL: ${FIELDLEDGER_PUBLIC_URL:-http://localhost:3001}
+      AUTH_DATABASE_URL: ${AUTH_DATABASE_URL:?set AUTH_DATABASE_URL}
+      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:?set BETTER_AUTH_SECRET}
+      BETTER_AUTH_URL: ${BETTER_AUTH_URL:-http://localhost:3000}
+      JWT_ISSUER: ${JWT_ISSUER:-http://localhost:3000}
+      JWT_AUDIENCE: ${JWT_AUDIENCE:-prismdesk-api}
+      API_INTERNAL_URL: http://api:8000
+    depends_on:
+      postgres: {condition: service_healthy}
+      api: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      start_period: 30s
+      retries: 6
+    ports: ["127.0.0.1:3000:3000"]
+  fieldledger-api:
+    build: ./sandbox-app/backend
+    environment:
+      FIELDLEDGER_DATABASE_URL: ${FIELDLEDGER_DATABASE_URL:?set FIELDLEDGER_DATABASE_URL}
+      FIELDLEDGER_INTERNAL_TOKEN: ${FIELDLEDGER_INTERNAL_TOKEN:?set FIELDLEDGER_INTERNAL_TOKEN}
+    depends_on:
+      postgres: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/ready', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      start_period: 30s
+      retries: 6
+    ports: ["127.0.0.1:8001:8001"]
+  fieldledger-web:
+    build: ./sandbox-app/frontend
+    environment:
+      FIELDLEDGER_API_URL: http://fieldledger-api:8001
+    depends_on:
+      fieldledger-api: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:3001/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      start_period: 30s
+      retries: 6
+    ports: ["127.0.0.1:3001:3001"]
+  sandbox-runner:
+    build: ./services/sandbox-runner
+    networks: [runner_internal]
+    environment:
+      SANDBOX_SERVICE_TOKEN: ${SANDBOX_SERVICE_TOKEN:?set SANDBOX_SERVICE_TOKEN}
+    volumes:
+      - ./sandbox-app/trusted-tests:/trusted-tests:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    mem_limit: 256m
+    cpus: 0.5
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=32m"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      start_period: 10s
+      retries: 6
+networks:
+  runner_internal:
+    internal: true
+volumes:
+  postgres_data:
